@@ -37,6 +37,14 @@
     padding: 8px 14px; gap: 10px; flex-wrap: wrap;
   }
   #roomCode { font-size: 1.1rem; font-weight: bold; background: rgba(255,255,255,.12); padding: 6px 12px; border-radius: 10px; }
+  #mapLabel { font-size: 1rem; font-weight: bold; background: rgba(255,255,255,.12); padding: 6px 12px; border-radius: 10px; }
+  #mapBanner {
+    position: absolute; top: 14px; left: 50%; transform: translateX(-50%) scale(.9);
+    background: rgba(0,0,0,.55); color: #fff; font-weight: bold; font-size: 1.3rem;
+    padding: 10px 22px; border-radius: 999px; pointer-events: none; white-space: nowrap;
+    opacity: 0; transition: opacity .25s, transform .25s; z-index: 5;
+  }
+  #mapBanner.show { opacity: 1; transform: translateX(-50%) scale(1); }
   #scoreboard { font-size: .95rem; }
   #message {
     text-align: center; font-size: 1.35rem; font-weight: bold; min-height: 1.6em;
@@ -44,7 +52,7 @@
   }
   #stage {
     position: relative; width: 100%; max-width: 1000px; margin: 0 auto;
-    height: min(58vh, 600px); min-height: 320px;
+    height: min(52vh, 600px); min-height: 300px;
     border-radius: 14px; overflow: hidden; touch-action: none;
     background: linear-gradient(180deg, #7ec8ff, #dff3ff);
   }
@@ -58,14 +66,18 @@
     display: flex; justify-content: space-between; padding: 10px 14px 22px;
     max-width: 1000px; margin: 0 auto;
   }
-  .pad { display: flex; gap: 12px; }
+  .pad { display: flex; gap: 12px; align-items: center; }
+  .pad.moves { display: grid; grid-template-columns: repeat(2, 64px); gap: 10px; }
   .ctl {
     width: 72px; height: 72px; border-radius: 50%; border: none;
     font-size: 1.7rem; background: rgba(255,255,255,.16); color: #fff;
     touch-action: none; cursor: pointer;
   }
+  .pad.moves .ctl { width: 64px; height: 64px; font-size: 1.5rem; }
   .ctl:active, .ctl.pressed { background: rgba(255,210,63,.55); }
   #punchBtn { background: rgba(255,90,90,.45); }
+  #kickBtn { background: rgba(255,160,60,.45); }
+  #grabBtn { background: rgba(120,200,255,.45); }
   .hint { text-align: center; opacity: .7; font-size: .85rem; padding-bottom: 16px; }
 </style>
 <script type="importmap">
@@ -86,18 +98,21 @@
     <b>Como jogar:</b><br>
     1. Um jogador cria a sala e manda o código de 4 letras pros amigos.<br>
     2. Os amigos entram com o código (até 4 jogadores).<br>
-    3. Anda, pula e dá soco pra empurrar os outros pra fora da arena!<br>
-    📱 No celular: botões na tela. 💻 No computador: setas ou WASD + J ou espaço pro soco.
+    3. Anda, pula e empurra os outros pra fora da arena! 👊 soco, 🦵 chute (mais forte) e 🤲 agarrar pra arremessar.<br>
+    🗺️ Cada rodada é num mapa diferente: Ilha 🌳, Praia 🏖️, Vulcão 🌋 ou Neve ❄️ (na neve escorrega!).<br>
+    📱 No celular: botões na tela. 💻 No computador: setas ou WASD + J soco, K chute, L agarrar.
   </div>
 </div>
 
 <div id="game">
   <div id="topbar">
     <div id="roomCode">Sala: ----</div>
+    <div id="mapLabel">Mapa: —</div>
     <div id="scoreboard"></div>
   </div>
   <div id="message"></div>
   <div id="stage">
+    <div id="mapBanner"></div>
     <div id="stageMsg">Carregando o jogo 3D… 🎮</div>
   </div>
   <div id="controls">
@@ -105,12 +120,14 @@
       <button class="ctl" id="leftBtn">◀️</button>
       <button class="ctl" id="rightBtn">▶️</button>
     </div>
-    <div class="pad">
-      <button class="ctl" id="jumpBtn">⬆️</button>
-      <button class="ctl" id="punchBtn">👊</button>
+    <div class="pad moves">
+      <button class="ctl" id="jumpBtn" title="Pular">⬆️</button>
+      <button class="ctl" id="punchBtn" title="Soco">👊</button>
+      <button class="ctl" id="kickBtn" title="Chute forte">🦵</button>
+      <button class="ctl" id="grabBtn" title="Agarrar e arremessar">🤲</button>
     </div>
   </div>
-  <div class="hint">Teclado: setas / WASD pra andar e pular, J ou espaço pra socar</div>
+  <div class="hint">Teclado: setas / WASD andar e pular · J ou espaço 👊 soco · K 🦵 chute · L 🤲 agarrar</div>
 </div>
 
 <script>
@@ -120,7 +137,7 @@ const $ = (id) => document.getElementById(id);
 const net = { youId: null, state: null };
 
 let ws = null;
-const input = { left: false, right: false, jump: false, punch: false };
+const input = { left: false, right: false, jump: false, punch: false, kick: false, grab: false };
 
 function connect(onOpen) {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -138,8 +155,15 @@ function connect(onOpen) {
       $('roomCode').textContent = 'Sala: ' + msg.code + ' (manda esse código pros amigos!)';
       if (window.__onJoined) window.__onJoined();
     } else if (msg.type === 'state') {
+      const prevMap = net.state && net.state.map;
+      const prevPhase = net.state && net.state.phase;
       net.state = msg;
       $('message').textContent = msg.message || '';
+      if (msg.mapName) $('mapLabel').textContent = 'Mapa: ' + msg.mapName;
+      // Banner grande no começo de cada rodada / quando o mapa muda
+      if (msg.map && (msg.map !== prevMap || (prevPhase === 'roundEnd' && msg.phase === 'playing'))) {
+        showMapBanner(msg.mapName || msg.map);
+      }
       $('scoreboard').innerHTML = msg.players
         .map(p => `<span style="color:${p.color}">●</span> ${escapeHtml(p.name)}: ${p.wins} 🏆`)
         .join(' &nbsp; ');
@@ -148,6 +172,15 @@ function connect(onOpen) {
   ws.onclose = () => {
     if (net.youId !== null) $('message').textContent = 'Conexão caiu 😢 Recarrega a página pra voltar.';
   };
+}
+
+let mapBannerTimer = null;
+function showMapBanner(mapName) {
+  const el = $('mapBanner');
+  el.textContent = 'Mapa: ' + mapName + (mapName.includes('Neve') ? ' (escorrega!)' : '');
+  el.classList.add('show');
+  clearTimeout(mapBannerTimer);
+  mapBannerTimer = setTimeout(() => el.classList.remove('show'), 2600);
 }
 
 function escapeHtml(s) {
@@ -190,13 +223,15 @@ bindButton('leftBtn', 'left');
 bindButton('rightBtn', 'right');
 bindButton('jumpBtn', 'jump');
 bindButton('punchBtn', 'punch');
+bindButton('kickBtn', 'kick');
+bindButton('grabBtn', 'grab');
 
 // Teclado (computador)
 const KEYMAP = {
   ArrowLeft: 'left', KeyA: 'left',
   ArrowRight: 'right', KeyD: 'right',
   ArrowUp: 'jump', KeyW: 'jump',
-  KeyJ: 'punch', Space: 'punch', KeyK: 'punch',
+  KeyJ: 'punch', Space: 'punch', KeyK: 'kick', KeyL: 'grab',
 };
 window.addEventListener('keydown', (e) => {
   const key = KEYMAP[e.code];
@@ -208,7 +243,7 @@ window.addEventListener('keyup', (e) => {
 });
 
 // ---------- Renderizador 3D (Three.js) ----------
-// O servidor continua mandando posições 2D (x: 0..1000, y: 0..600, arena x 170..830, topo y 450).
+// O servidor manda posições 2D (x: 0..1300, y: 0..600, arena x 140..1160, topo y 450).
 // Aqui mapeamos: x -> horizontal da arena 3D, y -> altura (pulo/queda), z -> fileirinha por jogador.
 async function start3D() {
   let THREE;
@@ -229,10 +264,10 @@ async function start3D() {
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x8fd0ff);
-  scene.fog = new THREE.Fog(0xbfe6ff, 26, 60);
+  scene.fog = new THREE.Fog(0xbfe6ff, 30, 72);
 
-  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 120);
-  camera.position.set(0, 5.4, 16.5);
+  const camera = new THREE.PerspectiveCamera(52, 1, 0.1, 140);
+  camera.position.set(0, 6.2, 20.5);
 
   function resize() {
     const w = stage.clientWidth || 1;
@@ -240,7 +275,7 @@ async function start3D() {
     renderer.setSize(w, h);
     camera.aspect = w / h;
     // Em tela estreita (celular em pé), afasta a câmera pra arena caber
-    camera.position.z = camera.aspect < 1 ? 23 : 16.5;
+    camera.position.z = camera.aspect < 1 ? 29 : 20.5; // arena maior: câmera mais longe
     camera.updateProjectionMatrix();
   }
   window.addEventListener('resize', resize);
@@ -248,62 +283,233 @@ async function start3D() {
   resize();
 
   // Luzes
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x6a9a5a, 0.95));
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x6a9a5a, 0.95);
+  scene.add(hemi);
   const sun = new THREE.DirectionalLight(0xfff2d8, 1.6);
-  sun.position.set(8, 14, 9);
+  sun.position.set(10, 16, 10);
   sun.castShadow = true;
   sun.shadow.mapSize.set(1024, 1024);
-  sun.shadow.camera.left = -11; sun.shadow.camera.right = 11;
+  sun.shadow.camera.left = -13; sun.shadow.camera.right = 13;
   sun.shadow.camera.top = 10; sun.shadow.camera.bottom = -6;
   scene.add(sun);
 
   const mat = (color, rough = 0.85) => new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: 0 });
 
-  // ----- Arena: ilha flutuante com bordas abertas -----
-  const ARENA_W = (830 - 170) / 50; // 13.2 unidades
-  const arena = new THREE.Group();
-  scene.add(arena);
+  // ----- Mapas (um por rodada, sorteado pelo servidor) -----
+  // Arena maior: servidor x 140..1160 -> 17.6 unidades no mundo 3D.
+  const ARENA_W = (1160 - 140) / 58;
+  const ARENA_D = 4.3;
+  const emissive = (color, intensity = 1) => new THREE.MeshStandardMaterial({
+    color, emissive: color, emissiveIntensity: intensity, roughness: 0.6,
+  });
 
-  const dirt = new THREE.Mesh(new THREE.BoxGeometry(ARENA_W, 0.8, 3.6), mat(0x8a5a33));
-  dirt.position.y = -0.55;
-  dirt.receiveShadow = true;
-  arena.add(dirt);
-
-  const grass = new THREE.Mesh(new THREE.BoxGeometry(ARENA_W + 0.25, 0.32, 3.85), mat(0x58b368, 0.95));
-  grass.position.y = -0.16; // topo da grama em y=0
-  grass.receiveShadow = true;
-  arena.add(grass);
-
-  // Faixinhas de perigo nas bordas (vermelho/branco)
-  for (const side of [-1, 1]) {
-    for (let i = 0; i < 4; i++) {
-      const stripe = new THREE.Mesh(
-        new THREE.BoxGeometry(0.34, 0.1, 0.85),
-        mat(i % 2 ? 0xffffff : 0xe23b3b, 0.7)
-      );
-      stripe.position.set(side * (ARENA_W / 2 - 0.18), 0.05, -1.35 + i * 0.9);
-      arena.add(stripe);
+  function dangerStripes(group) {
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < 5; i++) {
+        const stripe = new THREE.Mesh(
+          new THREE.BoxGeometry(0.36, 0.1, 0.78),
+          mat(i % 2 ? 0xffffff : 0xe23b3b, 0.7)
+        );
+        stripe.position.set(side * (ARENA_W / 2 - 0.2), 0.05, -1.72 + i * 0.86);
+        group.add(stripe);
+      }
     }
   }
 
-  // Parte de baixo da ilha (cone de terra/pedra)
-  const island = new THREE.Mesh(new THREE.ConeGeometry(4.6, 4.4, 7), mat(0x7a6248, 1));
-  island.rotation.x = Math.PI;
-  island.scale.set(1.45, 1, 0.42);
-  island.position.y = -3.1;
-  arena.add(island);
-
-  // Arvorezinhas decorativas nos cantos (atrás, fora do caminho)
-  for (const x of [-5.6, 5.6]) {
-    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, 0.7, 6), mat(0x7a4a26));
-    trunk.position.set(x, 0.35, -1.45);
-    trunk.castShadow = true;
-    arena.add(trunk);
-    const leaves = new THREE.Mesh(new THREE.SphereGeometry(0.52, 10, 8), mat(0x3e9e4f, 0.95));
-    leaves.position.set(x, 1.05, -1.45);
-    leaves.castShadow = true;
-    arena.add(leaves);
+  // Plataforma base de cada mapa: lateral, topo (y=0) e parte de baixo da ilha
+  function makePlatform(topColor, sideColor, underColor) {
+    const group = new THREE.Group();
+    const side = new THREE.Mesh(new THREE.BoxGeometry(ARENA_W, 0.85, ARENA_D), mat(sideColor));
+    side.position.y = -0.58;
+    side.receiveShadow = true;
+    group.add(side);
+    const top = new THREE.Mesh(new THREE.BoxGeometry(ARENA_W + 0.3, 0.34, ARENA_D + 0.3), mat(topColor, 0.95));
+    top.position.y = -0.17;
+    top.receiveShadow = true;
+    group.add(top);
+    const under = new THREE.Mesh(new THREE.ConeGeometry(5.6, 4.6, 7), mat(underColor, 1));
+    under.rotation.x = Math.PI;
+    under.scale.set(1.55, 1, 0.42);
+    under.position.y = -3.25;
+    group.add(under);
+    dangerStripes(group);
+    return group;
   }
+
+  function makeTree(x, z, leafColor = 0x3e9e4f) {
+    const g = new THREE.Group();
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.15, 0.8, 6), mat(0x7a4a26));
+    trunk.position.y = 0.4; trunk.castShadow = true; g.add(trunk);
+    const leaves = new THREE.Mesh(new THREE.SphereGeometry(0.6, 10, 8), mat(leafColor, 0.95));
+    leaves.position.y = 1.2; leaves.castShadow = true; g.add(leaves);
+    g.position.set(x, 0, z);
+    return g;
+  }
+
+  function makePalm(x, z, lean) {
+    const g = new THREE.Group();
+    let px = 0, py = 0;
+    for (let i = 0; i < 3; i++) {
+      const seg = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.12, 0.75, 6), mat(0x9a6b3f));
+      seg.position.set(px, py + 0.36, 0);
+      seg.rotation.z = lean * (0.12 + i * 0.1);
+      seg.castShadow = true;
+      g.add(seg);
+      px += lean * 0.16; py += 0.68;
+    }
+    for (let i = 0; i < 6; i++) {
+      const leaf = new THREE.Mesh(new THREE.ConeGeometry(0.16, 1.5, 5), mat(0x2fae5f, 0.9));
+      const a = (i / 6) * Math.PI * 2;
+      leaf.position.set(px + Math.cos(a) * 0.55, py + 0.32, Math.sin(a) * 0.55);
+      leaf.rotation.set(Math.sin(a) * 1.15, 0, -Math.cos(a) * 1.15);
+      leaf.castShadow = true;
+      g.add(leaf);
+    }
+    const coco = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 6), mat(0x6b4a26));
+    coco.position.set(px, py + 0.12, 0.15);
+    g.add(coco);
+    g.position.set(x, 0, z);
+    return g;
+  }
+
+  function makePine(x, z, scale = 1) {
+    const g = new THREE.Group();
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, 0.5, 6), mat(0x5d3d22));
+    trunk.position.y = 0.25; g.add(trunk);
+    for (let i = 0; i < 3; i++) {
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.72 - i * 0.18, 0.95, 8), mat(0x2e6b4f, 0.95));
+      cone.position.y = 0.85 + i * 0.55;
+      cone.castShadow = true;
+      g.add(cone);
+      const snowCap = new THREE.Mesh(new THREE.ConeGeometry(0.4 - i * 0.1, 0.4, 8), mat(0xffffff, 1));
+      snowCap.position.y = 1.12 + i * 0.55;
+      g.add(snowCap);
+    }
+    g.scale.setScalar(scale);
+    g.position.set(x, 0, z);
+    return g;
+  }
+
+  // --- Mapa Ilha 🌳 ---
+  const mapIlha = makePlatform(0x58b368, 0x8a5a33, 0x7a6248);
+  mapIlha.add(makeTree(-7.7, -1.6));
+  mapIlha.add(makeTree(7.7, -1.6));
+  mapIlha.add(makeTree(-6.4, -1.75));
+  const flowerColors = [0xff6b9d, 0xffd23f, 0xffffff, 0xb388ff];
+  for (let i = 0; i < 10; i++) {
+    const flower = new THREE.Mesh(new THREE.SphereGeometry(0.09, 8, 6), mat(flowerColors[i % 4], 0.7));
+    flower.position.set(-7.5 + i * 1.65, 0.09, i % 2 ? 1.85 : -1.9);
+    mapIlha.add(flower);
+  }
+
+  // --- Mapa Praia 🏖️ ---
+  const mapPraia = makePlatform(0xf2d492, 0xd9b26a, 0xc9a35c);
+  mapPraia.add(makePalm(-7.6, -1.55, 1));
+  mapPraia.add(makePalm(7.6, -1.55, -1));
+  // Guarda-sol
+  const umbrella = new THREE.Group();
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 1.7, 6), mat(0xffffff, 0.6));
+  pole.position.y = 0.85; umbrella.add(pole);
+  const canopy = new THREE.Mesh(new THREE.ConeGeometry(1.25, 0.5, 10), mat(0xff6b6b, 0.8));
+  canopy.position.y = 1.8; canopy.castShadow = true; umbrella.add(canopy);
+  const canopyTop = new THREE.Mesh(new THREE.ConeGeometry(0.62, 0.3, 10), mat(0xffffff, 0.8));
+  canopyTop.position.y = 1.98; umbrella.add(canopyTop);
+  umbrella.position.set(-5.9, 0, -1.35);
+  umbrella.rotation.z = 0.16;
+  mapPraia.add(umbrella);
+  // Bola de praia e estrela-do-mar
+  const beachBall = new THREE.Mesh(new THREE.SphereGeometry(0.34, 14, 10), mat(0xffd23f, 0.5));
+  beachBall.position.set(6.7, 0.34, 1.55); beachBall.castShadow = true;
+  mapPraia.add(beachBall);
+  const ballStripe = new THREE.Mesh(new THREE.SphereGeometry(0.345, 14, 10), mat(0x4da3ff, 0.5));
+  ballStripe.scale.set(0.45, 1, 1);
+  ballStripe.position.copy(beachBall.position);
+  mapPraia.add(ballStripe);
+  const starfish = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.34, 0.09, 5), mat(0xff8c42, 0.8));
+  starfish.position.set(4.9, 0.05, 1.8);
+  mapPraia.add(starfish);
+  // Mar em volta
+  const sea = new THREE.Mesh(
+    new THREE.PlaneGeometry(110, 55),
+    new THREE.MeshStandardMaterial({ color: 0x1595b8, roughness: 0.35, transparent: true, opacity: 0.94 })
+  );
+  sea.rotation.x = -Math.PI / 2;
+  sea.position.y = -2.7;
+  mapPraia.add(sea);
+
+  // --- Mapa Vulcão 🌋 ---
+  const mapVulcao = makePlatform(0x4a3a36, 0x33261f, 0x2a1e18);
+  // Rachaduras de lava no chão
+  for (let i = 0; i < 7; i++) {
+    const crack = new THREE.Mesh(new THREE.BoxGeometry(1.1 + (i % 3) * 0.5, 0.04, 0.13), emissive(0xff5a00, 1.6));
+    crack.position.set(-7.2 + i * 2.4, 0.03, i % 2 ? 1.75 : -1.8);
+    crack.rotation.y = (i % 3 - 1) * 0.5;
+    mapVulcao.add(crack);
+  }
+  // Pedras de obsidiana e rochas
+  for (const [x, z, h] of [[-7.8, -1.6, 1.5], [7.8, -1.6, 1.2], [-6.6, -1.8, 0.9], [6.6, -1.8, 1.7]]) {
+    const spike = new THREE.Mesh(new THREE.ConeGeometry(0.34, h, 5), mat(0x241a20, 0.55));
+    spike.position.set(x, h / 2, z);
+    spike.rotation.z = x < 0 ? 0.14 : -0.14;
+    spike.castShadow = true;
+    mapVulcao.add(spike);
+  }
+  for (let i = 0; i < 5; i++) {
+    const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.3 + (i % 3) * 0.12), mat(0x5a4a42, 1));
+    rock.position.set(-6 + i * 3, 0.22, -1.85);
+    rock.castShadow = true;
+    mapVulcao.add(rock);
+  }
+  // Lago de lava embaixo
+  const lava = new THREE.Mesh(
+    new THREE.PlaneGeometry(110, 55),
+    new THREE.MeshStandardMaterial({ color: 0xd63c00, emissive: 0xff4400, emissiveIntensity: 0.85, roughness: 0.5 })
+  );
+  lava.rotation.x = -Math.PI / 2;
+  lava.position.y = -2.9;
+  mapVulcao.add(lava);
+  for (let i = 0; i < 8; i++) {
+    const blob = new THREE.Mesh(new THREE.SphereGeometry(0.5 + (i % 3) * 0.35, 10, 8), emissive(0xffa200, 1.4));
+    blob.scale.y = 0.32;
+    blob.position.set(-14 + i * 4, -2.85, -4 - (i % 3) * 2.2);
+    mapVulcao.add(blob);
+  }
+
+  // --- Mapa Neve ❄️ (escorregadio!) ---
+  const mapNeve = makePlatform(0xeaf6ff, 0xb9d9ee, 0x9fc6de);
+  const ice = new THREE.Mesh(
+    new THREE.BoxGeometry(ARENA_W - 0.6, 0.05, ARENA_D - 0.5),
+    new THREE.MeshStandardMaterial({ color: 0xcfeeff, roughness: 0.18, transparent: true, opacity: 0.85 })
+  );
+  ice.position.y = 0.03;
+  ice.receiveShadow = true;
+  mapNeve.add(ice);
+  mapNeve.add(makePine(-7.7, -1.6, 1.15));
+  mapNeve.add(makePine(7.7, -1.6, 1.15));
+  mapNeve.add(makePine(-6.3, -1.8, 0.85));
+  mapNeve.add(makePine(6.3, -1.8, 0.85));
+  // Boneco de neve
+  const snowman = new THREE.Group();
+  const snowLow = new THREE.Mesh(new THREE.SphereGeometry(0.42, 12, 10), mat(0xffffff, 0.9));
+  snowLow.position.y = 0.36; snowLow.castShadow = true; snowman.add(snowLow);
+  const snowHead = new THREE.Mesh(new THREE.SphereGeometry(0.28, 12, 10), mat(0xffffff, 0.9));
+  snowHead.position.y = 0.98; snowHead.castShadow = true; snowman.add(snowHead);
+  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.34, 8), mat(0xff8c42, 0.7));
+  nose.rotation.x = Math.PI / 2;
+  nose.position.set(0, 0.98, 0.36);
+  snowman.add(nose);
+  snowman.position.set(5.2, 0, -1.6);
+  mapNeve.add(snowman);
+  for (let i = 0; i < 6; i++) {
+    const mound = new THREE.Mesh(new THREE.SphereGeometry(0.4 + (i % 3) * 0.16, 10, 8), mat(0xffffff, 1));
+    mound.scale.y = 0.45;
+    mound.position.set(-7 + i * 2.8, 0.02, i % 2 ? 1.9 : -1.95);
+    mapNeve.add(mound);
+  }
+
+  const mapGroups = { ilha: mapIlha, praia: mapPraia, vulcao: mapVulcao, neve: mapNeve };
+  for (const g of Object.values(mapGroups)) { g.visible = false; scene.add(g); }
+  mapIlha.visible = true;
 
   // ----- Fundo: nuvens, montanhas e sol -----
   const clouds = [];
@@ -317,11 +523,10 @@ async function start3D() {
       puff.scale.y = 0.62;
       cloud.add(puff);
     }
-    cloud.position.set(-16 + i * 5.2, 4.6 + (i % 3) * 1.7, -9 - (i % 3) * 2.5);
+    cloud.position.set(-18 + i * 6, 5.2 + (i % 3) * 1.7, -10 - (i % 3) * 2.5);
     scene.add(cloud);
     clouds.push(cloud);
   }
-  // Nuvens embaixo da ilha (sensação de altura)
   for (let i = 0; i < 5; i++) {
     const cloud = new THREE.Group();
     for (let j = 0; j < 3; j++) {
@@ -330,24 +535,82 @@ async function start3D() {
       puff.scale.y = 0.5;
       cloud.add(puff);
     }
-    cloud.position.set(-13 + i * 6.5, -6.5 - (i % 2), -5 - i);
+    cloud.position.set(-15 + i * 7.5, -6.8 - (i % 2), -6 - i);
     scene.add(cloud);
     clouds.push(cloud);
   }
+  const mountains = new THREE.Group();
   for (let i = 0; i < 4; i++) {
-    const mountain = new THREE.Mesh(new THREE.ConeGeometry(4.5 + i, 6 + i * 1.3, 6), mat(0x7fa8c9, 1));
-    mountain.position.set(-18 + i * 12, 0.5, -24);
-    scene.add(mountain);
-    const snow = new THREE.Mesh(new THREE.ConeGeometry(1.5 + i * 0.35, 2 + i * 0.4, 6), mat(0xffffff, 1));
-    snow.position.set(-18 + i * 12, 0.5 + (6 + i * 1.3) / 2 - 0.7, -24);
-    scene.add(snow);
+    const mountain = new THREE.Mesh(new THREE.ConeGeometry(5 + i, 7 + i * 1.4, 6), mat(0x7fa8c9, 1));
+    mountain.position.set(-21 + i * 14, 0.5, -26);
+    mountains.add(mountain);
+    const snow = new THREE.Mesh(new THREE.ConeGeometry(1.7 + i * 0.4, 2.2 + i * 0.45, 6), mat(0xffffff, 1));
+    snow.position.set(-21 + i * 14, 0.5 + (7 + i * 1.4) / 2 - 0.8, -26);
+    mountains.add(snow);
   }
+  scene.add(mountains);
   const sunBall = new THREE.Mesh(
-    new THREE.SphereGeometry(1.6, 16, 12),
+    new THREE.SphereGeometry(1.7, 16, 12),
     new THREE.MeshBasicMaterial({ color: 0xffe27a })
   );
-  sunBall.position.set(13, 9.5, -22);
+  sunBall.position.set(15, 10.5, -24);
   scene.add(sunBall);
+
+  // Partículas: neve caindo e faíscas do vulcão (levinhas)
+  function makeParticles(count, color, size, opacity) {
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = -12 + Math.random() * 24;
+      positions[i * 3 + 1] = Math.random() * 10;
+      positions[i * 3 + 2] = -3.5 + Math.random() * 6;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const points = new THREE.Points(geo, new THREE.PointsMaterial({
+      color, size, transparent: true, opacity, depthWrite: false,
+    }));
+    points.visible = false;
+    scene.add(points);
+    return points;
+  }
+  const snowFall = makeParticles(140, 0xffffff, 0.11, 0.95);
+  const embers = makeParticles(70, 0xffa200, 0.09, 0.95);
+  function moveParticles(points, dt, speed, t) {
+    const pos = points.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      let y = pos.getY(i) + speed * dt;
+      if (y > 10) y = -1;
+      if (y < -1) y = 10;
+      pos.setY(i, y);
+      pos.setX(i, pos.getX(i) + Math.sin(t * 1.6 + i) * dt * 0.35);
+    }
+    pos.needsUpdate = true;
+  }
+
+  // Tema de céu/luz de cada mapa
+  const MAP_THEMES = {
+    ilha:   { sky: 0x8fd0ff, fog: 0xbfe6ff, cloud: 0xffffff, sun: 0xffe27a, light: 0xfff2d8, hemiGround: 0x6a9a5a, mountains: true },
+    praia:  { sky: 0x7fdcff, fog: 0xcdf3ff, cloud: 0xffffff, sun: 0xfff3a0, light: 0xfff6da, hemiGround: 0xe8d9a0, mountains: false },
+    vulcao: { sky: 0x5a2e33, fog: 0x8a4a3a, cloud: 0x6b5a5e, sun: 0xff7a33, light: 0xffb38a, hemiGround: 0x4a2c22, mountains: false },
+    neve:   { sky: 0xcfe4f5, fog: 0xe8f4fc, cloud: 0xf4faff, sun: 0xfff6d8, light: 0xeaf4ff, hemiGround: 0xdceef8, mountains: true },
+  };
+  let currentMap = 'ilha';
+  function applyMap(id) {
+    if (!mapGroups[id] || id === currentMap && mapGroups[id].visible) { currentMap = id; return; }
+    currentMap = id;
+    for (const [key, g] of Object.entries(mapGroups)) g.visible = key === id;
+    const theme = MAP_THEMES[id];
+    scene.background.set(theme.sky);
+    scene.fog.color.set(theme.fog);
+    cloudMat.color.set(theme.cloud);
+    sunBall.material.color.set(theme.sun);
+    sun.color.set(theme.light);
+    hemi.groundColor.set(theme.hemiGround);
+    mountains.visible = theme.mountains;
+    snowFall.visible = id === 'neve';
+    embers.visible = id === 'vulcao';
+  }
+
 
   // ----- Bonequinhos 3D molengas -----
   const LANES = [-0.95, -0.32, 0.32, 0.95]; // fileirinha z por jogador, pra não sobrepor tudo
@@ -463,7 +726,7 @@ async function start3D() {
     return {
       group, inner, armL, armR, legL, legR, pupils, nameSprite, label,
       pos: new THREE.Vector3(0, 0, 0), target: new THREE.Vector3(0, 0, 0),
-      placed: false, punchAnim: 0,
+      placed: false, punchAnim: 0, kickAnim: 0, grabAnim: 0,
     };
   }
 
@@ -478,11 +741,11 @@ async function start3D() {
     chars.delete(id);
   }
 
-  // Servidor (x 0..1000, y 0..600) -> mundo 3D. Pé do jogador no servidor é y+45; chão da arena y=450.
+  // Servidor (x 0..1300) -> mundo 3D. Pé do jogador no servidor é y+45; chão da arena y=450.
   function toWorld(p, lane) {
     return new THREE.Vector3(
-      (p.x - 500) / 50,
-      (450 - (p.y + 45)) / 50,
+      (p.x - 650) / 58,
+      (450 - (p.y + 45)) / 58,
       LANES[lane % LANES.length]
     );
   }
@@ -497,8 +760,12 @@ async function start3D() {
     // Nuvens andando devagarinho
     for (const cloud of clouds) {
       cloud.position.x += dt * 0.35;
-      if (cloud.position.x > 22) cloud.position.x = -22;
+      if (cloud.position.x > 26) cloud.position.x = -26;
     }
+
+    if (net.state && net.state.map) applyMap(net.state.map);
+    if (snowFall.visible) moveParticles(snowFall, dt, -1.35, t);
+    if (embers.visible) moveParticles(embers, dt, 1.5, t);
 
     const players = net.state ? net.state.players : [];
     const seen = new Set();
@@ -553,12 +820,39 @@ async function start3D() {
       frontArm.rotation.x = -swing * 0.5 * (1 - c.punchAnim);
       frontArm.scale.set(1, 1 + c.punchAnim * 0.55, 1);
 
-      // Perninhas correndo / chutando no ar
+      // Perninhas correndo / chutando no ar; chute estica a perna da frente
       const legSwing = p.vy !== 0 && Math.abs(p.vy) > 60
         ? Math.sin(t * 16 + p.wobble) * 0.7
         : swing * 0.9;
-      c.legL.rotation.x = legSwing;
-      c.legR.rotation.x = -legSwing;
+      c.kickAnim += ((p.kicking ? 1 : 0) - c.kickAnim) * Math.min(1, dt * 16);
+      const frontLeg = p.facing >= 0 ? c.legR : c.legL;
+      const backLeg = p.facing >= 0 ? c.legL : c.legR;
+      backLeg.rotation.x = legSwing * (1 - c.kickAnim);
+      backLeg.rotation.z = 0;
+      frontLeg.rotation.x = -legSwing * (1 - c.kickAnim);
+      // Perna da frente sobe e estica pro lado no chute
+      frontLeg.rotation.z = (p.facing >= 0 ? 1 : -1) * c.kickAnim * 1.45;
+      frontLeg.scale.set(1, 1 + c.kickAnim * 0.5, 1);
+      if (c.kickAnim > 0.03) c.inner.rotation.z += (p.facing >= 0 ? -1 : 1) * c.kickAnim * 0.22;
+
+      // Agarrar: os dois bracinhos pra frente segurando o oponente
+      c.grabAnim += ((p.grabbing ? 1 : 0) - c.grabAnim) * Math.min(1, dt * 14);
+      if (c.grabAnim > 0.03) {
+        for (const arm of [c.armL, c.armR]) {
+          arm.rotation.z += ((arm === c.armR ? 1 : -1) * (0.35 + c.grabAnim * 1.15) - arm.rotation.z) * c.grabAnim;
+          arm.rotation.x *= 1 - c.grabAnim;
+          arm.scale.set(1, 1 + c.grabAnim * 0.4, 1);
+        }
+        c.inner.rotation.z += (p.facing >= 0 ? -1 : 1) * c.grabAnim * 0.12;
+      }
+      // Agarrado: balança desesperado tentando escapar
+      if (p.grabbed) {
+        c.inner.rotation.z = Math.sin(t * 22 + p.wobble) * 0.4;
+        c.armL.rotation.z = -2.4 + Math.sin(t * 20) * 0.5;
+        c.armR.rotation.z = 2.4 - Math.sin(t * 20) * 0.5;
+        c.legL.rotation.x = Math.sin(t * 24) * 0.9;
+        c.legR.rotation.x = -Math.sin(t * 24) * 0.9;
+      }
 
       // Pupilas olham pra direção que ele tá virado
       for (const pupil of c.pupils) pupil.position.x += ((p.facing * 0.05 + (pupil === c.pupils[0] ? -0.17 : 0.17)) - pupil.position.x) * Math.min(1, dt * 10);
@@ -569,8 +863,8 @@ async function start3D() {
     // Câmera acompanha de leve o meio da briga
     const focusX = aliveCount ? (avgX / aliveCount) * 0.22 : 0;
     camera.position.x += (focusX + Math.sin(t * 0.4) * 0.25 - camera.position.x) * Math.min(1, dt * 2.5);
-    camera.position.y = 5.4 + Math.sin(t * 0.55) * 0.18;
-    camera.lookAt(focusX * 0.7, 1.15, 0);
+    camera.position.y = 6.2 + Math.sin(t * 0.55) * 0.18;
+    camera.lookAt(focusX * 0.7, 1.0, 0);
 
     renderer.render(scene, camera);
   }
