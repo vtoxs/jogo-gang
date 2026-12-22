@@ -34,17 +34,41 @@ const server = http.createServer((req, res) => {
 });
 
 // ---------- Constantes do jogo ----------
-const WORLD_W = 1000;
+const WORLD_W = 1300;
 const WORLD_H = 600;
-const ARENA = { left: 170, right: 830, top: 450 }; // plataforma com bordas abertas
+const ARENA = { left: 140, right: 1160, top: 450 }; // plataforma maior, bordas abertas
 const GRAVITY = 1900;        // px/s²
-const MOVE_SPEED = 280;      // px/s
+const MOVE_SPEED = 300;      // px/s
 const JUMP_SPEED = 780;      // px/s
 const PUNCH_RANGE = 85;      // alcance do soco
 const PUNCH_COOLDOWN = 0.45; // segundos
+const KICK_RANGE = 100;      // alcance do chute
+const KICK_COOLDOWN = 1.1;   // chute é forte, mas demora pra usar de novo
+const GRAB_RANGE = 95;       // alcance do agarrar
+const GRAB_COOLDOWN = 1.6;   // segundos
+const GRAB_HOLD_TIME = 0.65; // tempo segurando antes de arremessar
 const MAX_PLAYERS = 4;
 const COLORS = ['#ff5a5a', '#4da3ff', '#ffd23f', '#7be382'];
-const SPAWNS = [300, 450, 600, 720];
+const SPAWNS = [380, 560, 740, 920];
+
+// Mapas sorteados a cada rodada. friction = quanto a velocidade fica ao parar
+// (perto de 1 = escorrega mais). Neve é escorregadia de propósito!
+const MAPS = [
+  { id: 'ilha',   name: 'Ilha 🌳',   friction: 0.7 },
+  { id: 'praia',  name: 'Praia 🏖️',  friction: 0.7 },
+  { id: 'vulcao', name: 'Vulcão 🌋', friction: 0.7 },
+  { id: 'neve',   name: 'Neve ❄️',   friction: 0.94 },
+];
+
+function pickMap(room) {
+  // Sorteia um mapa diferente do atual (não repete duas rodadas seguidas)
+  let map;
+  do {
+    map = MAPS[Math.floor(Math.random() * MAPS.length)];
+  } while (room.map && map.id === room.map.id && MAPS.length > 1);
+  room.map = map;
+  return map;
+}
 
 const rooms = new Map(); // código -> sala
 let nextId = 1;
@@ -77,15 +101,23 @@ function newPlayer(ws, name, room) {
     onGround: false,
     alive: true,
     wins: 0,
-    input: { left: false, right: false, jump: false, punch: false },
+    input: { left: false, right: false, jump: false, punch: false, kick: false, grab: false },
     punchTimer: 0,   // tempo restante da animação do soco
     punchCooldown: 0,
+    kickTimer: 0,    // tempo restante da animação do chute
+    kickCooldown: 0,
+    grabTimer: 0,    // tempo restante da animação de agarrar
+    grabCooldown: 0,
+    grabbingId: null, // quem este jogador está segurando
+    grabbedById: null, // quem está segurando este jogador
+    throwTimer: 0,   // tempo até arremessar quem está agarrado
     stun: 0,         // tempo sem controle depois de apanhar
     wobble: Math.random() * Math.PI * 2,
   };
 }
 
 function resetRound(room, message) {
+  const map = pickMap(room); // mapa novo (aleatório) a cada rodada
   let i = 0;
   for (const p of room.players.values()) {
     p.x = SPAWNS[i % SPAWNS.length];
@@ -93,12 +125,15 @@ function resetRound(room, message) {
     p.vx = 0; p.vy = 0;
     p.alive = true;
     p.stun = 0;
+    p.grabbingId = null;
+    p.grabbedById = null;
+    p.throwTimer = 0;
     p.facing = i % 2 === 0 ? 1 : -1;
     i++;
   }
   room.phase = 'playing';
-  room.message = message || '';
-  room.messageTimer = message ? 2.5 : 0;
+  room.message = message || `Mapa: ${map.name} — Empurra todo mundo! 💪`;
+  room.messageTimer = 2.5;
 }
 
 function alivePlayers(room) {
@@ -126,21 +161,69 @@ function tickRoom(room, dt) {
 
   if (room.phase === 'roundEnd') {
     room.roundTimer -= dt;
-    if (room.roundTimer <= 0) resetRound(room, 'Nova rodada! Empurra todo mundo! 💪');
+    if (room.roundTimer <= 0) resetRound(room);
     return;
   }
+
+  const friction = room.map ? room.map.friction : 0.7;
+  const slippery = friction > 0.85; // neve: acelera e freia devagar
 
   for (const p of room.players.values()) {
     if (!p.alive) continue;
     if (p.punchCooldown > 0) p.punchCooldown -= dt;
     if (p.punchTimer > 0) p.punchTimer -= dt;
+    if (p.kickCooldown > 0) p.kickCooldown -= dt;
+    if (p.kickTimer > 0) p.kickTimer -= dt;
+    if (p.grabCooldown > 0) p.grabCooldown -= dt;
+    if (p.grabTimer > 0) p.grabTimer -= dt;
     if (p.stun > 0) p.stun -= dt;
 
-    const canControl = p.stun <= 0;
-    // Andar
-    if (canControl && p.input.left) { p.vx = -MOVE_SPEED; p.facing = -1; }
-    else if (canControl && p.input.right) { p.vx = MOVE_SPEED; p.facing = 1; }
-    else if (p.onGround) p.vx *= 0.7; // atrito no chão
+    // Está agarrado: fica preso na frente de quem agarrou, sem controle
+    if (p.grabbedById !== null) {
+      const grabber = room.players.get(p.grabbedById);
+      if (!grabber || !grabber.alive || grabber.y > WORLD_H + 40) {
+        p.grabbedById = null;
+        if (grabber) grabber.grabbingId = null;
+      } else {
+        p.x = grabber.x + grabber.facing * 58;
+        p.y = grabber.y - 14;
+        p.vx = 0; p.vy = 0;
+        p.onGround = false;
+        p.stun = Math.max(p.stun, 0.2);
+        continue;
+      }
+    }
+
+    // Está segurando alguém: conta o tempo e arremessa
+    if (p.grabbingId !== null) {
+      const victim = room.players.get(p.grabbingId);
+      p.throwTimer -= dt;
+      if (!victim || !victim.alive) {
+        p.grabbingId = null;
+      } else if (p.throwTimer <= 0) {
+        victim.grabbedById = null;
+        victim.vx = p.facing * 780;
+        victim.vy = -460;
+        victim.onGround = false;
+        victim.stun = 0.55;
+        p.grabbingId = null;
+        room.message = `${p.name} arremessou ${victim.name}! 🤾`;
+        room.messageTimer = 2;
+      }
+    }
+
+    const canControl = p.stun <= 0; // pode andar segurando alguém, pra levar até a borda!
+    const canAttack = canControl && p.grabbingId === null;
+    // Andar (na neve, acelera escorregando)
+    if (canControl && (p.input.left || p.input.right)) {
+      const dir = p.input.left ? -1 : 1;
+      p.facing = dir;
+      if (slippery && p.onGround) {
+        p.vx += (dir * MOVE_SPEED - p.vx) * Math.min(1, dt * 4);
+      } else {
+        p.vx = dir * MOVE_SPEED;
+      }
+    } else if (p.onGround) p.vx *= friction; // atrito no chão (neve escorrega!)
 
     // Pular
     if (canControl && p.input.jump && p.onGround) {
@@ -148,21 +231,59 @@ function tickRoom(room, dt) {
       p.onGround = false;
     }
 
-    // Soco / empurrão
-    if (canControl && p.input.punch && p.punchCooldown <= 0) {
-      p.punchCooldown = PUNCH_COOLDOWN;
-      p.punchTimer = 0.22;
+    // Acha o oponente na frente, dentro do alcance
+    const targetInFront = (range) => {
+      let best = null;
       for (const other of room.players.values()) {
-        if (other === p || !other.alive) continue;
+        if (other === p || !other.alive || other.grabbedById !== null) continue;
         const dx = other.x - p.x;
         const dy = Math.abs(other.y - p.y);
         const inFront = Math.sign(dx) === p.facing || Math.abs(dx) < 25;
-        if (inFront && Math.abs(dx) <= PUNCH_RANGE && dy < 80) {
-          other.vx = p.facing * 560;
-          other.vy = -300;
-          other.onGround = false;
-          other.stun = 0.45;
+        if (inFront && Math.abs(dx) <= range && dy < 85) {
+          if (!best || Math.abs(dx) < Math.abs(best.x - p.x)) best = other;
         }
+      }
+      return best;
+    };
+
+    // Soco / empurrão
+    if (canAttack && p.input.punch && p.punchCooldown <= 0) {
+      p.punchCooldown = PUNCH_COOLDOWN;
+      p.punchTimer = 0.22;
+      const other = targetInFront(PUNCH_RANGE);
+      if (other) {
+        other.vx = p.facing * 560;
+        other.vy = -300;
+        other.onGround = false;
+        other.stun = 0.45;
+      }
+    }
+
+    // Chute: empurrão bem mais forte, mas demora pra usar de novo
+    if (canAttack && p.input.kick && p.kickCooldown <= 0) {
+      p.kickCooldown = KICK_COOLDOWN;
+      p.kickTimer = 0.32;
+      const other = targetInFront(KICK_RANGE);
+      if (other) {
+        other.vx = p.facing * 900;
+        other.vy = -420;
+        other.onGround = false;
+        other.stun = 0.65;
+      }
+    }
+
+    // Agarrar: segura o oponente e arremessa na direção que está olhando
+    if (canAttack && p.input.grab && p.grabCooldown <= 0) {
+      p.grabCooldown = GRAB_COOLDOWN;
+      p.grabTimer = GRAB_HOLD_TIME + 0.15;
+      const other = targetInFront(GRAB_RANGE);
+      if (other) {
+        p.grabbingId = other.id;
+        p.throwTimer = GRAB_HOLD_TIME;
+        other.grabbedById = p.id;
+        other.vx = 0; other.vy = 0;
+        other.onGround = false;
+        other.stun = GRAB_HOLD_TIME + 0.4;
       }
     }
 
@@ -203,13 +324,19 @@ function broadcast(room) {
     code: room.code,
     phase: room.phase,
     message: room.message,
+    map: room.map ? room.map.id : 'ilha',
+    mapName: room.map ? room.map.name : 'Ilha 🌳',
     arena: ARENA,
     players: [...room.players.values()].map((p) => ({
       id: p.id, name: p.name, color: p.color,
       x: Math.round(p.x), y: Math.round(p.y),
       vx: Math.round(p.vx), vy: Math.round(p.vy),
       facing: p.facing, alive: p.alive, wins: p.wins,
-      punching: p.punchTimer > 0, wobble: p.wobble,
+      punching: p.punchTimer > 0,
+      kicking: p.kickTimer > 0,
+      grabbing: p.grabbingId !== null || p.grabTimer > 0,
+      grabbed: p.grabbedById !== null,
+      wobble: p.wobble,
     })),
   });
   for (const p of room.players.values()) {
@@ -250,7 +377,8 @@ wss.on('connection', (ws) => {
 
     if (msg.type === 'create' && !room) {
       const code = makeCode();
-      const newRoom = { code, players: new Map(), phase: 'playing', message: '', messageTimer: 0, roundTimer: 0 };
+      const newRoom = { code, players: new Map(), phase: 'playing', message: '', messageTimer: 0, roundTimer: 0, map: null };
+      pickMap(newRoom); // mapa da primeira rodada
       rooms.set(code, newRoom);
       enterRoom(newRoom, msg.name);
     } else if (msg.type === 'join' && !room) {
@@ -264,11 +392,17 @@ wss.on('connection', (ws) => {
       player.input.right = !!msg.right;
       player.input.jump = !!msg.jump;
       player.input.punch = !!msg.punch;
+      player.input.kick = !!msg.kick;
+      player.input.grab = !!msg.grab;
     }
   });
 
   ws.on('close', () => {
     if (room && player) {
+      for (const p of room.players.values()) {
+        if (p.grabbingId === player.id) p.grabbingId = null;
+        if (p.grabbedById === player.id) p.grabbedById = null;
+      }
       room.players.delete(player.id);
       room.message = `${player.name} saiu da sala.`;
       room.messageTimer = 2.5;
