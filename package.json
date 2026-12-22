@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"Jogo multiplayer estilo Gang Beasts: bonequinhos molengas se empurrando pra derrubar o outro da arena, com salas por código.","engines":{"node":">=18"},"main":"server.js","name":"empurra-empurra","scripts":{"start":"node server.js"},"version":"1.0.0"}
