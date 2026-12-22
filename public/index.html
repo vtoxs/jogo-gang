@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Empurra-Empurra 🥊</title>
+<title>Empurra-Empurra 3D 🥊</title>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
@@ -42,7 +42,18 @@
     text-align: center; font-size: 1.35rem; font-weight: bold; min-height: 1.6em;
     text-shadow: 0 2px 6px rgba(0,0,0,.5); padding: 0 10px;
   }
-  canvas { display: block; margin: 0 auto; width: 100%; max-width: 1000px; touch-action: none; }
+  #stage {
+    position: relative; width: 100%; max-width: 1000px; margin: 0 auto;
+    height: min(58vh, 600px); min-height: 320px;
+    border-radius: 14px; overflow: hidden; touch-action: none;
+    background: linear-gradient(180deg, #7ec8ff, #dff3ff);
+  }
+  #stage canvas { display: block; width: 100%; height: 100%; }
+  #stageMsg {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    text-align: center; padding: 24px; color: #234; font-weight: bold; font-size: 1.1rem;
+    pointer-events: none;
+  }
   #controls {
     display: flex; justify-content: space-between; padding: 10px 14px 22px;
     max-width: 1000px; margin: 0 auto;
@@ -57,12 +68,15 @@
   #punchBtn { background: rgba(255,90,90,.45); }
   .hint { text-align: center; opacity: .7; font-size: .85rem; padding-bottom: 16px; }
 </style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
 </head>
 <body>
 
 <div id="menu">
-  <h1>🥊 Empurra-Empurra</h1>
-  <p class="sub">Bonequinhos molengas se empurrando pra derrubar o outro da arena. Quem cair, perde!</p>
+  <h1>🥊 Empurra-Empurra 3D</h1>
+  <p class="sub">Bonequinhos molengas em 3D se empurrando pra derrubar o outro da arena. Quem cair, perde!</p>
   <input id="nameInput" placeholder="Seu nome" maxlength="14">
   <button class="big" id="createBtn">➕ Criar sala</button>
   <input id="codeInput" placeholder="CÓDIGO" maxlength="4">
@@ -83,7 +97,9 @@
     <div id="scoreboard"></div>
   </div>
   <div id="message"></div>
-  <canvas id="canvas" width="1000" height="600"></canvas>
+  <div id="stage">
+    <div id="stageMsg">Carregando o jogo 3D… 🎮</div>
+  </div>
   <div id="controls">
     <div class="pad">
       <button class="ctl" id="leftBtn">◀️</button>
@@ -99,12 +115,11 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const canvas = $('canvas');
-const ctx = canvas.getContext('2d');
+
+// Estado compartilhado com o renderizador 3D (preenchido pelas mensagens do servidor)
+const net = { youId: null, state: null };
 
 let ws = null;
-let youId = null;
-let state = null;
 const input = { left: false, right: false, jump: false, punch: false };
 
 function connect(onOpen) {
@@ -117,12 +132,13 @@ function connect(onOpen) {
       $('error').textContent = msg.message;
       ws.close(); ws = null;
     } else if (msg.type === 'joined') {
-      youId = msg.youId;
+      net.youId = msg.youId;
       $('menu').style.display = 'none';
       $('game').style.display = 'block';
       $('roomCode').textContent = 'Sala: ' + msg.code + ' (manda esse código pros amigos!)';
+      if (window.__onJoined) window.__onJoined();
     } else if (msg.type === 'state') {
-      state = msg;
+      net.state = msg;
       $('message').textContent = msg.message || '';
       $('scoreboard').innerHTML = msg.players
         .map(p => `<span style="color:${p.color}">●</span> ${escapeHtml(p.name)}: ${p.wins} 🏆`)
@@ -130,7 +146,7 @@ function connect(onOpen) {
     }
   };
   ws.onclose = () => {
-    if (youId !== null) $('message').textContent = 'Conexão caiu 😢 Recarrega a página pra voltar.';
+    if (net.youId !== null) $('message').textContent = 'Conexão caiu 😢 Recarrega a página pra voltar.';
   };
 }
 
@@ -154,7 +170,7 @@ $('joinBtn').onclick = () => {
 // Envia os controles pro servidor sempre que mudam
 let lastSent = '';
 setInterval(() => {
-  if (!ws || ws.readyState !== 1 || youId === null) return;
+  if (!ws || ws.readyState !== 1 || net.youId === null) return;
   const payload = JSON.stringify({ type: 'input', ...input });
   if (payload !== lastSent) { ws.send(payload); lastSent = payload; }
 }, 33);
@@ -191,123 +207,376 @@ window.addEventListener('keyup', (e) => {
   if (key) { input[key] = false; e.preventDefault(); }
 });
 
-// ---------- Desenho ----------
-function drawPlayer(p, t) {
-  if (!p.alive) return;
-  const wob = Math.sin(t * 8 + p.wobble) * 0.08;          // balanço gelatinoso
-  const squash = 1 + wob + Math.min(Math.abs(p.vy) / 4000, 0.18);
-  const tilt = Math.max(-0.35, Math.min(0.35, p.vx / 900)); // inclina andando
+// ---------- Renderizador 3D (Three.js) ----------
+// O servidor continua mandando posições 2D (x: 0..1000, y: 0..600, arena x 170..830, topo y 450).
+// Aqui mapeamos: x -> horizontal da arena 3D, y -> altura (pulo/queda), z -> fileirinha por jogador.
+async function start3D() {
+  let THREE;
+  try {
+    THREE = await import('three');
+  } catch (e) {
+    $('stageMsg').textContent = 'Não consegui carregar o jogo 3D 😢 Confere sua internet e recarrega a página.';
+    return;
+  }
 
-  ctx.save();
-  ctx.translate(p.x, p.y);
-  ctx.rotate(tilt);
+  const stage = $('stage');
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5)); // leve pro celular simples
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  stage.appendChild(renderer.domElement);
+  $('stageMsg').style.display = 'none';
 
-  // Bracinhos (um estica no soco)
-  ctx.strokeStyle = p.color;
-  ctx.lineWidth = 13;
-  ctx.lineCap = 'round';
-  const armSwing = Math.sin(t * 10 + p.wobble) * 10;
-  ctx.beginPath(); // braço de trás
-  ctx.moveTo(-p.facing * 18, 0);
-  ctx.lineTo(-p.facing * 38, 22 + armSwing);
-  ctx.stroke();
-  ctx.beginPath(); // braço da frente
-  ctx.moveTo(p.facing * 18, 0);
-  if (p.punching) ctx.lineTo(p.facing * 62, -6);
-  else ctx.lineTo(p.facing * 38, 22 - armSwing);
-  ctx.stroke();
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x8fd0ff);
+  scene.fog = new THREE.Fog(0xbfe6ff, 26, 60);
 
-  // Perninhas
-  ctx.lineWidth = 12;
-  ctx.beginPath();
-  ctx.moveTo(-12, 34); ctx.lineTo(-16, 52 + Math.max(0, armSwing));
-  ctx.moveTo(12, 34); ctx.lineTo(16, 52 + Math.max(0, -armSwing));
-  ctx.stroke();
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 120);
+  camera.position.set(0, 5.4, 16.5);
 
-  // Corpo molenga
-  ctx.scale(2 - squash > 0 ? 1 / Math.sqrt(squash) : 1, squash);
-  ctx.fillStyle = p.color;
-  ctx.beginPath();
-  ctx.ellipse(0, 0, 30, 42, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = 'rgba(255,255,255,.35)';
-  ctx.beginPath();
-  ctx.ellipse(-10, -16, 11, 17, -0.4, 0, Math.PI * 2);
-  ctx.fill();
+  function resize() {
+    const w = stage.clientWidth || 1;
+    const h = stage.clientHeight || 1;
+    renderer.setSize(w, h);
+    camera.aspect = w / h;
+    // Em tela estreita (celular em pé), afasta a câmera pra arena caber
+    camera.position.z = camera.aspect < 1 ? 23 : 16.5;
+    camera.updateProjectionMatrix();
+  }
+  window.addEventListener('resize', resize);
+  window.__onJoined = resize;
+  resize();
 
-  // Olhinhos olhando pra frente
-  ctx.fillStyle = '#fff';
-  ctx.beginPath(); ctx.arc(p.facing * 8 - 8, -18, 7, 0, Math.PI * 2); ctx.fill();
-  ctx.beginPath(); ctx.arc(p.facing * 8 + 9, -18, 7, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#222';
-  ctx.beginPath(); ctx.arc(p.facing * 11 - 8, -18, 3.4, 0, Math.PI * 2); ctx.fill();
-  ctx.beginPath(); ctx.arc(p.facing * 11 + 9, -18, 3.4, 0, Math.PI * 2); ctx.fill();
+  // Luzes
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x6a9a5a, 0.95));
+  const sun = new THREE.DirectionalLight(0xfff2d8, 1.6);
+  sun.position.set(8, 14, 9);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(1024, 1024);
+  sun.shadow.camera.left = -11; sun.shadow.camera.right = 11;
+  sun.shadow.camera.top = 10; sun.shadow.camera.bottom = -6;
+  scene.add(sun);
 
-  // Boquinha
-  ctx.strokeStyle = '#222';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(p.facing * 6, -4, 7, 0.15 * Math.PI, 0.85 * Math.PI);
-  ctx.stroke();
+  const mat = (color, rough = 0.85) => new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: 0 });
 
-  ctx.restore();
+  // ----- Arena: ilha flutuante com bordas abertas -----
+  const ARENA_W = (830 - 170) / 50; // 13.2 unidades
+  const arena = new THREE.Group();
+  scene.add(arena);
 
-  // Nome sobre o bonequinho
-  ctx.font = 'bold 19px system-ui, Arial';
-  ctx.textAlign = 'center';
-  ctx.fillStyle = 'rgba(0,0,0,.45)';
-  const label = p.name + (p.id === youId ? ' (você)' : '');
-  const w = ctx.measureText(label).width + 16;
-  ctx.beginPath();
-  ctx.roundRect(p.x - w / 2, p.y - 88, w, 26, 8);
-  ctx.fill();
-  ctx.fillStyle = '#fff';
-  ctx.fillText(label, p.x, p.y - 69);
-}
+  const dirt = new THREE.Mesh(new THREE.BoxGeometry(ARENA_W, 0.8, 3.6), mat(0x8a5a33));
+  dirt.position.y = -0.55;
+  dirt.receiveShadow = true;
+  arena.add(dirt);
 
-function draw() {
-  const t = performance.now() / 1000;
-  // Céu
-  const sky = ctx.createLinearGradient(0, 0, 0, 600);
-  sky.addColorStop(0, '#7ec8ff');
-  sky.addColorStop(1, '#dff3ff');
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, 1000, 600);
+  const grass = new THREE.Mesh(new THREE.BoxGeometry(ARENA_W + 0.25, 0.32, 3.85), mat(0x58b368, 0.95));
+  grass.position.y = -0.16; // topo da grama em y=0
+  grass.receiveShadow = true;
+  arena.add(grass);
 
-  // Nuvens
-  ctx.fillStyle = 'rgba(255,255,255,.85)';
+  // Faixinhas de perigo nas bordas (vermelho/branco)
+  for (const side of [-1, 1]) {
+    for (let i = 0; i < 4; i++) {
+      const stripe = new THREE.Mesh(
+        new THREE.BoxGeometry(0.34, 0.1, 0.85),
+        mat(i % 2 ? 0xffffff : 0xe23b3b, 0.7)
+      );
+      stripe.position.set(side * (ARENA_W / 2 - 0.18), 0.05, -1.35 + i * 0.9);
+      arena.add(stripe);
+    }
+  }
+
+  // Parte de baixo da ilha (cone de terra/pedra)
+  const island = new THREE.Mesh(new THREE.ConeGeometry(4.6, 4.4, 7), mat(0x7a6248, 1));
+  island.rotation.x = Math.PI;
+  island.scale.set(1.45, 1, 0.42);
+  island.position.y = -3.1;
+  arena.add(island);
+
+  // Arvorezinhas decorativas nos cantos (atrás, fora do caminho)
+  for (const x of [-5.6, 5.6]) {
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, 0.7, 6), mat(0x7a4a26));
+    trunk.position.set(x, 0.35, -1.45);
+    trunk.castShadow = true;
+    arena.add(trunk);
+    const leaves = new THREE.Mesh(new THREE.SphereGeometry(0.52, 10, 8), mat(0x3e9e4f, 0.95));
+    leaves.position.set(x, 1.05, -1.45);
+    leaves.castShadow = true;
+    arena.add(leaves);
+  }
+
+  // ----- Fundo: nuvens, montanhas e sol -----
+  const clouds = [];
+  const cloudMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, transparent: true, opacity: 0.92 });
+  for (let i = 0; i < 7; i++) {
+    const cloud = new THREE.Group();
+    const puffs = 3 + (i % 2);
+    for (let j = 0; j < puffs; j++) {
+      const puff = new THREE.Mesh(new THREE.SphereGeometry(0.7 + ((i + j) % 3) * 0.28, 10, 8), cloudMat);
+      puff.position.set(j * 0.95 - puffs * 0.45, (j % 2) * 0.22, 0);
+      puff.scale.y = 0.62;
+      cloud.add(puff);
+    }
+    cloud.position.set(-16 + i * 5.2, 4.6 + (i % 3) * 1.7, -9 - (i % 3) * 2.5);
+    scene.add(cloud);
+    clouds.push(cloud);
+  }
+  // Nuvens embaixo da ilha (sensação de altura)
   for (let i = 0; i < 5; i++) {
-    const cx = ((i * 260 + t * 18) % 1150) - 80;
-    const cy = 60 + (i % 3) * 55;
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, 55, 22, 0, 0, Math.PI * 2);
-    ctx.ellipse(cx + 38, cy + 6, 42, 18, 0, 0, Math.PI * 2);
-    ctx.fill();
+    const cloud = new THREE.Group();
+    for (let j = 0; j < 3; j++) {
+      const puff = new THREE.Mesh(new THREE.SphereGeometry(1.1 + j * 0.3, 10, 8), cloudMat);
+      puff.position.set(j * 1.4 - 1.4, 0, 0);
+      puff.scale.y = 0.5;
+      cloud.add(puff);
+    }
+    cloud.position.set(-13 + i * 6.5, -6.5 - (i % 2), -5 - i);
+    scene.add(cloud);
+    clouds.push(cloud);
+  }
+  for (let i = 0; i < 4; i++) {
+    const mountain = new THREE.Mesh(new THREE.ConeGeometry(4.5 + i, 6 + i * 1.3, 6), mat(0x7fa8c9, 1));
+    mountain.position.set(-18 + i * 12, 0.5, -24);
+    scene.add(mountain);
+    const snow = new THREE.Mesh(new THREE.ConeGeometry(1.5 + i * 0.35, 2 + i * 0.4, 6), mat(0xffffff, 1));
+    snow.position.set(-18 + i * 12, 0.5 + (6 + i * 1.3) / 2 - 0.7, -24);
+    scene.add(snow);
+  }
+  const sunBall = new THREE.Mesh(
+    new THREE.SphereGeometry(1.6, 16, 12),
+    new THREE.MeshBasicMaterial({ color: 0xffe27a })
+  );
+  sunBall.position.set(13, 9.5, -22);
+  scene.add(sunBall);
+
+  // ----- Bonequinhos 3D molengas -----
+  const LANES = [-0.95, -0.32, 0.32, 0.95]; // fileirinha z por jogador, pra não sobrepor tudo
+  const chars = new Map(); // id -> { group, parts..., target }
+
+  function makeNameSprite(label) {
+    const c = document.createElement('canvas');
+    c.width = 256; c.height = 64;
+    const g = c.getContext('2d');
+    g.fillStyle = 'rgba(0,0,0,.45)';
+    g.beginPath();
+    g.roundRect(6, 10, 244, 44, 14);
+    g.fill();
+    g.fillStyle = '#fff';
+    g.font = 'bold 30px system-ui, Arial';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(label, 128, 34, 232);
+    const tex = new THREE.CanvasTexture(c);
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }));
+    sprite.scale.set(2.3, 0.58, 1);
+    sprite.position.y = 2.85;
+    return sprite;
   }
 
-  const arena = state ? state.arena : { left: 170, right: 830, top: 450 };
-  // Plataforma (arena) — bordas abertas, caiu fora já era!
-  ctx.fillStyle = '#8a5a33';
-  ctx.fillRect(arena.left, arena.top, arena.right - arena.left, 46);
-  ctx.fillStyle = '#58b368';
-  ctx.fillRect(arena.left - 6, arena.top - 10, arena.right - arena.left + 12, 18);
-  ctx.fillStyle = 'rgba(0,0,0,.18)';
-  for (let x = arena.left + 30; x < arena.right; x += 70) ctx.fillRect(x, arena.top + 12, 34, 8);
-  // Setinhas de perigo nas bordas
-  ctx.font = '26px Arial';
-  ctx.textAlign = 'center';
-  ctx.fillText('⚠️', arena.left + 4, arena.top - 22);
-  ctx.fillText('⚠️', arena.right - 4, arena.top - 22);
+  function makeCharacter(p) {
+    const color = new THREE.Color(p.color);
+    const bodyMat = mat(color, 0.65);
+    const group = new THREE.Group();
+    const inner = new THREE.Group(); // balanço/squash sem mexer na posição
+    group.add(inner);
 
-  if (state) for (const p of state.players) drawPlayer(p, t);
-  else {
-    ctx.fillStyle = '#335';
-    ctx.font = 'bold 26px system-ui, Arial';
-    ctx.fillText('Esperando jogadores…', 500, 300);
+    // Corpo gelatinoso (feijãozinho)
+    const body = new THREE.Mesh(new THREE.SphereGeometry(0.62, 18, 14), bodyMat);
+    body.scale.set(1, 1.35, 0.88);
+    body.position.y = 0.98;
+    body.castShadow = true;
+    inner.add(body);
+
+    // Barriguinha clarinha
+    const belly = new THREE.Mesh(
+      new THREE.SphereGeometry(0.44, 14, 10),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8, transparent: true, opacity: 0.35 })
+    );
+    belly.scale.set(0.9, 1.15, 0.6);
+    belly.position.set(0, 0.85, 0.34);
+    inner.add(belly);
+
+    // Cabeça
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.44, 18, 14), bodyMat);
+    head.position.y = 1.92;
+    head.castShadow = true;
+    inner.add(head);
+
+    // Olhinhos (branco + pupila que olha pra direção do movimento)
+    const pupils = [];
+    for (const side of [-1, 1]) {
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 8), mat(0xffffff, 0.4));
+      eye.position.set(side * 0.17, 2.0, 0.36);
+      inner.add(eye);
+      const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.062, 8, 6), mat(0x222222, 0.4));
+      pupil.position.set(side * 0.17, 2.0, 0.47);
+      inner.add(pupil);
+      pupils.push(pupil);
+    }
+    // Boquinha
+    const mouth = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.028, 6, 12, Math.PI), mat(0x333333, 0.6));
+    mouth.position.set(0, 1.8, 0.42);
+    mouth.rotation.z = Math.PI;
+    inner.add(mouth);
+
+    // Bracinhos (ombro gira; o da frente estica no soco)
+    function makeArm(side) {
+      const shoulder = new THREE.Group();
+      shoulder.position.set(side * 0.58, 1.42, 0);
+      const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.5, 4, 8), bodyMat);
+      arm.position.y = -0.36;
+      arm.castShadow = true;
+      shoulder.add(arm);
+      const hand = new THREE.Mesh(new THREE.SphereGeometry(0.17, 10, 8), bodyMat);
+      hand.position.y = -0.72;
+      hand.castShadow = true;
+      shoulder.add(hand);
+      inner.add(shoulder);
+      return shoulder;
+    }
+    const armL = makeArm(-1);
+    const armR = makeArm(1);
+
+    // Perninhas com pezinho
+    function makeLeg(side) {
+      const hip = new THREE.Group();
+      hip.position.set(side * 0.26, 0.42, 0);
+      const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.15, 0.3, 4, 8), bodyMat);
+      leg.position.y = -0.22;
+      leg.castShadow = true;
+      hip.add(leg);
+      const foot = new THREE.Mesh(new THREE.SphereGeometry(0.17, 10, 8), mat(0x333333, 0.7));
+      foot.scale.set(1, 0.6, 1.35);
+      foot.position.set(0, -0.42, 0.08);
+      hip.add(foot);
+      inner.add(hip);
+      return hip;
+    }
+    const legL = makeLeg(-1);
+    const legR = makeLeg(1);
+
+    const label = p.name + (p.id === net.youId ? ' (você)' : '');
+    const nameSprite = makeNameSprite(label);
+    group.add(nameSprite);
+
+    scene.add(group);
+    return {
+      group, inner, armL, armR, legL, legR, pupils, nameSprite, label,
+      pos: new THREE.Vector3(0, 0, 0), target: new THREE.Vector3(0, 0, 0),
+      placed: false, punchAnim: 0,
+    };
   }
-  requestAnimationFrame(draw);
+
+  function removeCharacter(id) {
+    const c = chars.get(id);
+    if (!c) return;
+    scene.remove(c.group);
+    c.group.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); }
+    });
+    chars.delete(id);
+  }
+
+  // Servidor (x 0..1000, y 0..600) -> mundo 3D. Pé do jogador no servidor é y+45; chão da arena y=450.
+  function toWorld(p, lane) {
+    return new THREE.Vector3(
+      (p.x - 500) / 50,
+      (450 - (p.y + 45)) / 50,
+      LANES[lane % LANES.length]
+    );
+  }
+
+  let last = performance.now();
+  function animate(now) {
+    requestAnimationFrame(animate);
+    const dt = Math.min((now - last) / 1000, 0.05);
+    last = now;
+    const t = now / 1000;
+
+    // Nuvens andando devagarinho
+    for (const cloud of clouds) {
+      cloud.position.x += dt * 0.35;
+      if (cloud.position.x > 22) cloud.position.x = -22;
+    }
+
+    const players = net.state ? net.state.players : [];
+    const seen = new Set();
+    let avgX = 0, aliveCount = 0;
+
+    players.forEach((p, i) => {
+      seen.add(p.id);
+      let c = chars.get(p.id);
+      if (!c) { c = makeCharacter(p); chars.set(p.id, c); }
+
+      // Atualiza o nome se mudou (ex.: "(você)")
+      const label = p.name + (p.id === net.youId ? ' (você)' : '');
+      if (label !== c.label) {
+        c.group.remove(c.nameSprite);
+        c.nameSprite.material.map.dispose();
+        c.nameSprite.material.dispose();
+        c.nameSprite = makeNameSprite(label);
+        c.label = label;
+        c.group.add(c.nameSprite);
+      }
+
+      c.group.visible = p.alive;
+      c.target.copy(toWorld(p, i));
+      if (!c.placed || c.pos.distanceTo(c.target) > 6) { c.pos.copy(c.target); c.placed = true; }
+      // Suaviza o movimento entre os estados do servidor (30x/s)
+      c.pos.lerp(c.target, 1 - Math.pow(0.0001, dt));
+      c.group.position.copy(c.pos);
+
+      if (p.alive) { avgX += c.pos.x; aliveCount++; }
+
+      // Balanço gelatinoso + squash no pulo/queda
+      const wob = Math.sin(t * 8 + p.wobble) * 0.06;
+      const stretch = Math.max(-0.16, Math.min(0.22, -p.vy / 3200));
+      const squashY = 1 + wob + stretch;
+      c.inner.scale.set(1 / Math.sqrt(squashY), squashY, 1 / Math.sqrt(squashY));
+      // Inclina andando / voando
+      c.inner.rotation.z = Math.max(-0.38, Math.min(0.38, -p.vx / 1100));
+      c.inner.rotation.y = p.facing * 0.32;
+      // Pulinhos quando anda
+      const speed = Math.abs(p.vx);
+      c.inner.position.y = speed > 40 ? Math.abs(Math.sin(t * 13 + p.wobble)) * 0.09 : 0;
+
+      // Bracinhos balançando; soco estica o braço da frente
+      const swing = Math.sin(t * (speed > 40 ? 13 : 5) + p.wobble) * (speed > 40 ? 0.85 : 0.3);
+      c.punchAnim += ((p.punching ? 1 : 0) - c.punchAnim) * Math.min(1, dt * 18);
+      const frontArm = p.facing >= 0 ? c.armR : c.armL;
+      const backArm = p.facing >= 0 ? c.armL : c.armR;
+      backArm.rotation.z = (p.facing >= 0 ? -1 : 1) * 0.35 + swing * 0.7;
+      backArm.rotation.x = swing * 0.5;
+      // Braço da frente: de balanço normal pra esticado na horizontal no soco
+      frontArm.rotation.z = (p.facing >= 0 ? 1 : -1) * (0.35 + c.punchAnim * 1.25) - swing * 0.7 * (1 - c.punchAnim);
+      frontArm.rotation.x = -swing * 0.5 * (1 - c.punchAnim);
+      frontArm.scale.set(1, 1 + c.punchAnim * 0.55, 1);
+
+      // Perninhas correndo / chutando no ar
+      const legSwing = p.vy !== 0 && Math.abs(p.vy) > 60
+        ? Math.sin(t * 16 + p.wobble) * 0.7
+        : swing * 0.9;
+      c.legL.rotation.x = legSwing;
+      c.legR.rotation.x = -legSwing;
+
+      // Pupilas olham pra direção que ele tá virado
+      for (const pupil of c.pupils) pupil.position.x += ((p.facing * 0.05 + (pupil === c.pupils[0] ? -0.17 : 0.17)) - pupil.position.x) * Math.min(1, dt * 10);
+    });
+
+    for (const id of [...chars.keys()]) if (!seen.has(id)) removeCharacter(id);
+
+    // Câmera acompanha de leve o meio da briga
+    const focusX = aliveCount ? (avgX / aliveCount) * 0.22 : 0;
+    camera.position.x += (focusX + Math.sin(t * 0.4) * 0.25 - camera.position.x) * Math.min(1, dt * 2.5);
+    camera.position.y = 5.4 + Math.sin(t * 0.55) * 0.18;
+    camera.lookAt(focusX * 0.7, 1.15, 0);
+
+    renderer.render(scene, camera);
+  }
+  requestAnimationFrame(animate);
 }
-draw();
+start3D();
 </script>
 </body>
 </html>
